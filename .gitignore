@@ -16,3 +16,13 @@ dist/
 # OS
 .DS_Store
 Thumbs.db
+
+# Android / Gradle (keep wrapper files and Room schemas in Git)
+.gradle/
+.kotlin/
+build/
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
