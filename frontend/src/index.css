@@ -10,6 +10,13 @@
   box-sizing: border-box;
 }
 
+.app-content {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
 body {
   margin: 0;
 }

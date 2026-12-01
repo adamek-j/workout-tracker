@@ -1,5 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
+import catalog from './exercises.json'
+import { isAndroidApp, loadHistory, saveHistory } from './storage'
 
 type Exercise = {
   id: number
@@ -32,18 +34,11 @@ type SavedData = {
   workouts: Workout[]
 }
 
-type LoadedData = {
-  workouts: Workout[]
-  error: string | null
-}
-
 type GroupScore = {
   group: string
   reps: number
   sets: number
 }
-
-const STORAGE_KEY = 'workout-tracker-v1'
 
 const GROUPS = [
   'CHEST',
@@ -74,17 +69,6 @@ function isStringArray(value: unknown): value is string[] {
   return (
       Array.isArray(value) &&
       value.every((item: unknown) => typeof item === 'string')
-  )
-}
-
-function isExercise(value: unknown): value is Exercise {
-  return (
-      isRecord(value) &&
-      typeof value.id === 'number' &&
-      Number.isInteger(value.id) &&
-      typeof value.name === 'string' &&
-      isStringArray(value.muscleGroups) &&
-      value.muscleGroups.length > 0
   )
 }
 
@@ -146,31 +130,6 @@ function isSavedData(value: unknown): value is SavedData {
   )
 }
 
-function readSavedData(): LoadedData {
-  const failure: LoadedData = {
-    workouts: [],
-    error:
-        'Could not read workout history. Saving is disabled ' +
-        'to avoid overwriting existing data.',
-  }
-
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-
-    if (raw === null) {
-      return { workouts: [], error: null }
-    }
-
-    const data: unknown = JSON.parse(raw)
-
-    if (!isSavedData(data)) return failure
-
-    return { workouts: data.workouts, error: null }
-  } catch {
-    return failure
-  }
-}
-
 function rankGroups(workout: Workout): GroupScore[] {
   const scores = new Map<string, GroupScore>()
 
@@ -218,13 +177,13 @@ function getDayLabel(workout: Workout): string {
 }
 
 function App() {
-  const [initialData] = useState(readSavedData)
-  const [workouts, setWorkouts] = useState(initialData.workouts)
+  const [workouts, setWorkouts] = useState<Workout[]>([])
+  const [historyReady, setHistoryReady] = useState(false)
+  const [storageError, setStorageError] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const savingRef = useRef(false)
   const [saveError, setSaveError] = useState<string | null>(null)
-
-  const [exercises, setExercises] = useState<Exercise[]>([])
-  const [loading, setLoading] = useState(true)
-  const [apiError, setApiError] = useState<string | null>(null)
+  const exercises: Exercise[] = catalog
 
   const [view, setView] = useState<'calendar' | 'day'>('calendar')
   const [selectedDate, setSelectedDate] = useState(
@@ -242,53 +201,39 @@ function App() {
   const [message, setMessage] = useState('')
 
   useEffect(() => {
-    const controller = new AbortController()
-
-    async function loadExercises() {
+    let active = true
+    async function initializeHistory() {
       try {
-        const response = await fetch('/api/exercises', {
-          signal: controller.signal,
-        })
-
-        if (controller.signal.aborted) return
-
-        if (!response.ok) {
-          setApiError(
-              `Could not load exercises (HTTP ${response.status}).`
-          )
+        const data = await loadHistory()
+        if (!active) return
+        if (!isSavedData(data)) {
+          setStorageError('History has an invalid format. Saving is disabled to protect existing data.')
           return
         }
-
-        const data: unknown = await response.json()
-
-        if (controller.signal.aborted) return
-
-        if (
-            !Array.isArray(data) ||
-            !data.every(isExercise)
-        ) {
-          setApiError('The exercise catalog has an invalid format.')
-          return
-        }
-
-        setExercises(data)
+        setWorkouts(data.workouts)
       } catch {
-        if (!controller.signal.aborted) {
-          setApiError(
-              'Could not load exercises. Check that the backend is running.'
-          )
-        }
+        if (active) setStorageError('Could not read history. Restart the app before making changes.')
       } finally {
-        if (!controller.signal.aborted) {
-          setLoading(false)
-        }
+        if (active) setHistoryReady(true)
       }
     }
-
-    void loadExercises()
-
-    return () => controller.abort()
+    void initializeHistory()
+    return () => { active = false }
   }, [])
+
+  useEffect(() => {
+    function handleBack(event: Event) {
+      if (savingRef.current) {
+        event.preventDefault()
+      } else if (view === 'day') {
+        event.preventDefault()
+        setMessage('')
+        setView('calendar')
+      }
+    }
+    window.addEventListener('android-back', handleBack)
+    return () => window.removeEventListener('android-back', handleBack)
+  }, [view])
 
   const filteredExercises = exercises.filter(exercise =>
       exercise.muscleGroups.includes(selectedGroup)
@@ -299,7 +244,7 @@ function App() {
   )
 
   const isFinished = Boolean(selectedWorkout?.finishedAt)
-  const storageBlocked = Boolean(initialData.error)
+  const storageBlocked = !historyReady || Boolean(storageError) || saving
 
   const totalSets = selectedWorkout?.exercises.reduce(
       (total, exercise) => total + exercise.sets.length,
@@ -323,8 +268,11 @@ function App() {
           index < firstWeekday ? null : index - firstWeekday + 1
   )
 
-  function persist(nextWorkouts: Workout[]): boolean {
-    if (storageBlocked) return false
+  async function persist(nextWorkouts: Workout[]): Promise<boolean> {
+    if (storageBlocked || savingRef.current) return false
+    savingRef.current = true
+    setSaving(true)
+    setMessage('')
 
     try {
       const data: SavedData = {
@@ -332,13 +280,17 @@ function App() {
         workouts: nextWorkouts,
       }
 
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
+      await saveHistory(data)
       setWorkouts(nextWorkouts)
       setSaveError(null)
       return true
     } catch {
-      setSaveError('Could not save changes. Please try again.')
+      setSaveError('Could not confirm the save. Restart the app to reload stored data before editing.')
+      setStorageError('Editing is disabled until the app is restarted.')
       return false
+    } finally {
+      savingRef.current = false
+      setSaving(false)
     }
   }
 
@@ -367,7 +319,7 @@ function App() {
     clearInputs()
   }
 
-  function addSet(event: FormEvent<HTMLFormElement>) {
+  async function addSet(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setMessage('')
 
@@ -439,12 +391,12 @@ function App() {
         )
         : [...workouts, updatedWorkout]
 
-    if (persist(nextWorkouts)) {
+    if (await persist(nextWorkouts)) {
       setMessage('Set saved.')
     }
   }
 
-  function removeSet(exerciseId: number, setId: string) {
+  async function removeSet(exerciseId: number, setId: string) {
     if (!selectedWorkout || isFinished || storageBlocked) return
 
     const updatedExercises = selectedWorkout.exercises
@@ -466,12 +418,12 @@ function App() {
                 : workout
         )
 
-    if (persist(nextWorkouts)) {
+    if (await persist(nextWorkouts)) {
       setMessage('Set removed.')
     }
   }
 
-  function finishDay() {
+  async function finishDay() {
     if (
         !selectedWorkout ||
         totalSets === 0 ||
@@ -490,13 +442,13 @@ function App() {
         workout.date === selectedDate ? updatedWorkout : workout
     )
 
-    if (persist(nextWorkouts)) {
+    if (await persist(nextWorkouts)) {
       clearInputs()
       setView('calendar')
     }
   }
 
-  function reopenDay() {
+  async function reopenDay() {
     if (!selectedWorkout || !isFinished || storageBlocked) return
 
     const updatedWorkout = { ...selectedWorkout }
@@ -506,7 +458,7 @@ function App() {
         workout.date === selectedDate ? updatedWorkout : workout
     )
 
-    if (persist(nextWorkouts)) {
+    if (await persist(nextWorkouts)) {
       setSelectedGroup('')
       setSelectedExerciseId('')
       clearInputs()
@@ -531,12 +483,16 @@ function App() {
           </p>
         </header>
 
-        {initialData.error && (
-            <p role="alert">{initialData.error}</p>
+        {storageError && (
+            <p role="alert">{storageError}</p>
         )}
 
         {saveError && <p role="alert">{saveError}</p>}
 
+        {saving && <p role="status">Saving...</p>}
+        {!historyReady && <p role="status">Loading history...</p>}
+
+        <fieldset className="app-content" disabled={saving || !historyReady}>
         {view === 'calendar' ? (
             <section aria-labelledby="calendar-title">
               <h2 id="calendar-title">Calendar</h2>
@@ -654,10 +610,7 @@ function App() {
                       ))}
                     </div>
 
-                    {loading && <p>Loading exercises...</p>}
-                    {apiError && <p role="alert">{apiError}</p>}
-
-                    {selectedGroup && !loading && !apiError && (
+                    {selectedGroup && (
                         <>
                           <h3>{selectedGroup} exercises</h3>
 
@@ -818,8 +771,11 @@ function App() {
             </section>
         )}
 
+        </fieldset>
         <footer>
-          Saved sets stay in this browser. Unsaved inputs are not stored.
+          {isAndroidApp()
+            ? 'Saved on this device in SQLite. Unsaved inputs are not stored.'
+            : 'Saved in this browser. Unsaved inputs are not stored.'}
         </footer>
       </main>
   )
